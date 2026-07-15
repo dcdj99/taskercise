@@ -1,6 +1,6 @@
 # Taskercise design specification
 
-**Status:** DRAFT — user-approved design, awaiting written-spec review  
+**Status:** APPROVED — user approved written specification on 2026-07-16  
 **Date:** 2026-07-16  
 **Product:** Taskercise  
 **Tagline:** A movement companion for Codex sessions.
@@ -189,4 +189,3 @@ The project adopts a lightweight version of Spectrea’s spec-driven discipline:
 7. Profile and progress persist locally and export/import successfully.
 8. Core selection logic, local data persistence, responsive UI behavior, and Codex-event mapping have automated tests.
 9. The app has a runnable local demo and a concise hackathon README explaining how Codex is used.
-
