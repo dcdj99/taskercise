@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { MOVEMENT_CATALOG } from '../shared/catalog';
 import {
   AVOIDANCES,
@@ -18,6 +18,8 @@ import {
   type Environment,
   type Movement,
   type MovementPlanStep,
+  type PhonePlanStepDto,
+  type PhoneSessionDto,
   type Profile,
   type ScheduledStep,
   type SessionActionRequest,
@@ -42,6 +44,12 @@ export interface LocalExport {
   sessions: WorkoutSession[];
 }
 
+export interface PhonePairing {
+  sessionId: string;
+  token: string;
+  expiresAt: string;
+}
+
 export interface CreateSessionInput {
   mode: SessionMode;
   plan: SessionPlan;
@@ -51,6 +59,7 @@ export interface CreateSessionInput {
 export interface SessionServiceOptions {
   now?: () => Date;
   idFactory?: () => string;
+  pairingTtlMs?: number;
 }
 
 export interface SessionService {
@@ -59,6 +68,9 @@ export interface SessionService {
   getProfile(): Profile | null;
   createSession(input: CreateSessionInput): WorkoutSession;
   getSession(sessionId: string): WorkoutSession | null;
+  createPhonePairing(sessionId: string): PhonePairing;
+  getPhoneSession(sessionId: string, token: string): PhoneSessionDto;
+  applyPhoneAction(sessionId: string, token: string, request: SessionActionRequest): PhoneSessionDto;
   applyAction(sessionId: string, request: SessionActionRequest): WorkoutSession;
   updateCodexLink(sessionId: string, link: CodexSessionLink): WorkoutSession;
   getMomentum(): Momentum;
@@ -314,6 +326,46 @@ function uniqueIds(ids: readonly string[]): string[] {
   return [...new Set(ids)];
 }
 
+function pairingTokenHash(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+function toPhoneStep(step: ScheduledStep): PhonePlanStepDto {
+  if (step.kind === 'movement') {
+    return {
+      id: step.id,
+      kind: step.kind,
+      title: step.movement.name,
+      cue: step.movement.cue,
+      durationSeconds: step.durationSeconds
+    };
+  }
+
+  return {
+    id: step.id,
+    kind: step.kind,
+    title: step.title,
+    cue: step.cue,
+    durationSeconds: step.durationSeconds
+  };
+}
+
+function toPhoneSession(session: WorkoutSession): PhoneSessionDto {
+  return {
+    id: session.id,
+    status: session.status,
+    title: session.plan.title,
+    totalDurationSeconds: session.plan.totalDurationSeconds,
+    currentStepIndex: session.currentStepIndex,
+    steps: session.plan.steps.map(toPhoneStep),
+    completedMovementIds: session.completedMovementIds,
+    skippedMovementIds: session.skippedMovementIds,
+    codexLifecycle: session.codexLink.lifecycle,
+    allowedActions: session.plan.allowedActions,
+    safetyNotice: session.plan.safetyNotice
+  };
+}
+
 interface MovementTarget {
   step: MovementPlanStep;
   index: number;
@@ -365,9 +417,33 @@ export function createSessionService(databasePath: string, options: SessionServi
   const database = createDatabase(databasePath);
   const now = options.now ?? (() => new Date());
   const idFactory = options.idFactory ?? randomUUID;
+  const pairingTtlMs = options.pairingTtlMs ?? 90 * 60 * 1000;
 
   function timestamp(): string {
     return now().toISOString();
+  }
+
+  function requireAuthorizedPhoneSession(sessionId: string, token: string): WorkoutSession {
+    const row = database
+      .prepare('SELECT expires_at FROM pairings WHERE token_hash = ? AND session_id = ?')
+      .get(pairingTokenHash(token), sessionId);
+
+    if (row === undefined) {
+      throw new Error('Invalid or expired pairing');
+    }
+
+    const expiresAt = Date.parse(readString(row['expires_at'], 'pairings.expires_at'));
+    if (!Number.isFinite(expiresAt) || expiresAt <= now().getTime()) {
+      database.prepare('DELETE FROM pairings WHERE token_hash = ?').run(pairingTokenHash(token));
+      throw new Error('Invalid or expired pairing');
+    }
+
+    const session = readSession(sessionId);
+    if (session === null) {
+      throw new Error('Invalid or expired pairing');
+    }
+
+    return session;
   }
 
   function persistSession(session: WorkoutSession): WorkoutSession {
@@ -465,6 +541,35 @@ export function createSessionService(databasePath: string, options: SessionServi
 
     getSession(sessionId: string): WorkoutSession | null {
       return readSession(sessionId);
+    },
+
+    createPhonePairing(sessionId: string): PhonePairing {
+      const session = readSession(sessionId);
+      if (session === null) {
+        throw new Error('Session not found');
+      }
+
+      const token = randomBytes(32).toString('base64url');
+      const createdAt = timestamp();
+      const expiresAt = new Date(now().getTime() + pairingTtlMs).toISOString();
+      database
+        .prepare('INSERT INTO pairings (token_hash, session_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
+        .run(pairingTokenHash(token), session.id, expiresAt, createdAt);
+
+      return { sessionId: session.id, token, expiresAt };
+    },
+
+    getPhoneSession(sessionId: string, token: string): PhoneSessionDto {
+      return toPhoneSession(requireAuthorizedPhoneSession(sessionId, token));
+    },
+
+    applyPhoneAction(sessionId: string, token: string, request: SessionActionRequest): PhoneSessionDto {
+      const session = requireAuthorizedPhoneSession(sessionId, token);
+      if (!session.plan.allowedActions.includes(request.action)) {
+        throw new Error('This action is not available on the phone');
+      }
+
+      return toPhoneSession(this.applyAction(sessionId, request));
     },
 
     applyAction(sessionId: string, request: SessionActionRequest): WorkoutSession {
